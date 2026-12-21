@@ -2,11 +2,19 @@ import { getMeta, getView, openMemoDB, putMeta, putView, putViewSync } from './c
 import { Store } from './core/store';
 import { journalReplay } from './core/journal';
 import { LOCAL_OWNER, type Note, type ViewState } from './core/types';
-import { displayTitle, noteFileName } from './core/title';
-import { readConfig, WebTokenProvider, type TokenProvider } from './auth/google';
+import { displayTitle, noteFileName, TITLE_MAX } from './core/title';
+import { readConfig, StaticTokenProvider, testToken, WebTokenProvider, type TokenProvider } from './auth/google';
 import { pickDriveTextFiles } from './auth/picker';
-import { decodeText, DriveError, RestDrive } from './sync/drive';
+import { decodeTextStrict, DriveError, RestDrive } from './sync/drive';
 import { SyncEngine } from './sync/engine';
+
+export const IMPORT_MAX_BYTES = 1024 * 1024;
+
+export interface ImportResult {
+  imported: number;
+  skipped: { name: string; reason: string }[];
+  openNoteId?: string;
+}
 
 export interface AccountInfo {
   id: string;
@@ -30,10 +38,16 @@ export class App {
     const db = await openMemoDB();
     const store = await Store.open(db);
     const cfg = readConfig();
-    const provider = auth ?? new WebTokenProvider(cfg.clientId);
-    const drive = new RestDrive(() => provider.token());
+    const fixed = testToken();
+    const provider: TokenProvider = auth ?? (fixed ? new StaticTokenProvider(fixed) : new WebTokenProvider(cfg.clientId));
+    const drive = new RestDrive(
+      () => provider.token(),
+      () => provider.invalidate()
+    );
     const engine = new SyncEngine(store, (acc) => (acc === store.owner ? drive : null));
     const app = new App(store, engine, provider);
+    // 조용히 다시 받을 수 있으면 '동기화 대기'로 두고 다음 클릭을 기다린다. 실패한 뒤에만 '다시 연결'
+    engine.onAuthError = () => (provider.trySilentRefresh && provider.hint && !app.silentFailed ? 'auth-refresh' : 'auth');
 
     // 1) 기기에서 마지막 화면을 먼저 복구한다 (로그인·동기화를 기다리지 않는다)
     await journalReplay(store);
@@ -63,17 +77,38 @@ export class App {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') kick();
     });
-    // 토큰이 만료된 상태에서 사용자가 클릭하면 그 동작 안에서 조용히 재발급을 시도한다
-    document.addEventListener(
-      'pointerdown',
-      () => {
-        if (app.account && !provider.ready && provider.trySilentRefresh && engine.state.problem === 'auth') {
-          void provider.trySilentRefresh().then((ok) => ok && kick());
-        }
-      },
-      true
-    );
+    // 토큰 갱신이 필요하면 다음 클릭(목록, 폴더, 버튼, 편집기) 안에서 조용히 다시 받는다. 타자 중에는 하지 않는다
+    document.addEventListener('pointerdown', (e) => void app.maybeRefresh(e), true);
     return app;
+  }
+
+  silentFailed = false;
+  private refreshing = false;
+
+  async maybeRefresh(e?: Event) {
+    const p = this.auth;
+    if (!this.account || p.ready || !p.trySilentRefresh || !p.hint || this.refreshing || this.silentFailed) return;
+    if (e?.target instanceof Element && e.target.closest('[data-auth-button]')) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    this.refreshing = true;
+    // 재발급 창이 닫힌 뒤 편집기 포커스와 커서를 원래대로 돌려 놓는다
+    const active = document.activeElement as HTMLTextAreaElement | HTMLInputElement | null;
+    const sel = active && 'selectionStart' in active ? [active.selectionStart, active.selectionEnd] : null;
+    try {
+      const ok = await p.trySilentRefresh();
+      if (ok) {
+        void this.engine.syncNow();
+      } else {
+        this.silentFailed = true;
+        this.engine.setState({ problem: 'auth' });
+      }
+    } finally {
+      this.refreshing = false;
+      if (active && document.contains(active)) {
+        active.focus({ preventScroll: true });
+        if (sel && sel[0] !== null) active.setSelectionRange(sel[0], sel[1]);
+      }
+    }
   }
 
   subscribe(fn: () => void) {
@@ -122,18 +157,19 @@ export class App {
   // ---------- 계정 ----------
 
   get configured() {
-    return !!this.config.clientId;
+    return !!this.config.clientId || !!testToken();
   }
 
   async connect(switchAccount = false) {
     await this.auth.connect({ switchAccount, hint: this.account?.email });
+    this.silentFailed = false;
     const drive = new RestDrive(() => this.auth.token());
     const me = await drive.about();
     const meta = await getMeta(this.store.db);
     meta.accounts[me.permissionId] = { ...(meta.accounts[me.permissionId] ?? {}), id: me.permissionId, email: me.emailAddress };
     meta.currentAccount = me.permissionId;
     await putMeta(this.store.db, meta);
-    if (this.auth instanceof WebTokenProvider) this.auth.setHint(me.emailAddress);
+    this.auth.setHint?.(me.emailAddress);
     this.account = { id: me.permissionId, email: me.emailAddress };
     this.store.owner = me.permissionId;
     this.emit();
@@ -164,19 +200,35 @@ export class App {
     this.emit();
   }
 
-  // ---------- 가져오기·내보내기 ----------
+  // ---------- 가져오기·내보내기 (기획서 9장) ----------
 
-  async importFiles(files: FileList | File[], folderId: string | null): Promise<number> {
-    let count = 0;
+  /** 기기의 txt 파일 가져오기 */
+  async importFiles(files: FileList | File[], folderId: string | null): Promise<ImportResult> {
+    const result: ImportResult = { imported: 0, skipped: [] };
     for (const file of Array.from(files)) {
-      const body = decodeText(await file.arrayBuffer()).replace(/\r\n?/g, '\n');
-      await this.createImported(file.name, body, folderId);
-      count++;
+      if (file.size > IMPORT_MAX_BYTES) {
+        result.skipped.push({ name: file.name, reason: '1MB를 넘어요' });
+        continue;
+      }
+      const text = decodeTextStrict(await file.arrayBuffer());
+      if (text === null) {
+        result.skipped.push({ name: file.name, reason: '글자 인코딩을 알 수 없어요' });
+        continue;
+      }
+      await this.createImported(file.name, text, folderId);
+      result.imported++;
     }
-    return count;
+    return result;
   }
 
-  async importFromDrive(folderId: string | null): Promise<number> {
+  /**
+   * Picker로 고른 Drive txt를 복사해 새 메모로 만든다. 원본은 옮기거나 고치지 않는다.
+   * 이미 가져온 원본이면 askDuplicate로 '열기' 또는 '사본으로 다시 가져오기'를 묻는다.
+   */
+  async importFromDrive(
+    folderId: string | null,
+    askDuplicate: (name: string, existing: Note) => Promise<'open' | 'copy' | 'skip'>
+  ): Promise<ImportResult> {
     if (!this.account) throw new DriveError('auth', 'Drive에 연결해 주세요');
     let token: string;
     try {
@@ -186,25 +238,48 @@ export class App {
     }
     const picked = await pickDriveTextFiles(token, this.config);
     const drive = new RestDrive(() => this.auth.token());
-    let count = 0;
+    const result: ImportResult = { imported: 0, skipped: [] };
+    const notes = await this.store.allNotes();
     for (const f of picked) {
-      const body = (await drive.download(f.id)).replace(/\r\n?/g, '\n');
-      await this.createImported(f.name, body, folderId);
-      count++;
+      const existing = notes.find((n) => n.importSrc === f.id && !n.trashed);
+      if (existing) {
+        const choice = await askDuplicate(f.name, existing);
+        if (choice === 'open') {
+          result.openNoteId = existing.id;
+          continue;
+        }
+        if (choice === 'skip') continue;
+      }
+      try {
+        const meta = await drive.get(f.id);
+        if (meta?.size && Number(meta.size) > IMPORT_MAX_BYTES) {
+          result.skipped.push({ name: f.name, reason: '1MB를 넘어요' });
+          continue;
+        }
+        const text = decodeTextStrict(await drive.downloadBytes(f.id));
+        if (text === null) {
+          result.skipped.push({ name: f.name, reason: '글자 인코딩을 알 수 없어요' });
+          continue;
+        }
+        await this.createImported(f.name, text, folderId, f.id);
+        result.imported++;
+      } catch (e) {
+        result.skipped.push({ name: f.name, reason: e instanceof Error ? e.message : '읽지 못했어요' });
+      }
     }
-    return count;
+    return result;
   }
 
-  private async createImported(fileName: string, body: string, folderId: string | null) {
+  private async createImported(fileName: string, raw: string, folderId: string | null, src?: string) {
     const n = await this.store.createNote(folderId);
-    const base = fileName.replace(/\.txt$/i, '').trim();
-    const firstLine = body.split('\n').find((l) => l.trim())?.trim() ?? '';
-    // 파일명이 첫 줄과 같으면 제목 칸은 비워 '첫 줄 = 제목' 규칙을 따른다
-    await this.store.saveContent(n.id, { title: base === firstLine ? '' : base, body });
+    const title = [...fileName.replace(/\.txt$/i, '').trim()].slice(0, TITLE_MAX).join('');
+    const eol: '\n' | '\r\n' = /\r\n/.test(raw) ? '\r\n' : '\n';
+    await this.store.db.put('notes', { ...n, importSrc: src, eol });
+    await this.store.saveContent(n.id, { title, body: raw.replace(/\r\n?/g, '\n') });
   }
 
-  async exportNote(note: Pick<Note, 'title' | 'body'>) {
-    await exportText(noteFileName(note.title, note.body), note.body);
+  async exportNote(note: Pick<Note, 'title' | 'body' | 'eol'>) {
+    await exportText(noteFileName(note.title, note.body), note.eol === '\r\n' ? note.body.replace(/\n/g, '\r\n') : note.body);
   }
 }
 

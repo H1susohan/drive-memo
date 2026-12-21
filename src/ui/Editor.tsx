@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { App } from '../app';
 import type { Note, SaveState } from '../core/types';
-import { displayTitle } from '../core/title';
+import { displayTitle, TITLE_MAX } from '../core/title';
 import { noteStatus, when, type Data } from './shared';
 import { chooseDialog, confirmDialog, toast } from './dialog';
 import { folderTree } from './shared';
@@ -42,6 +42,13 @@ export function Editor({ app, data, noteId, cursor, scroll, onBack, showBack }: 
     };
   }, [app, noteId]);
 
+  // 본문을 내려받는 중에 열었으면, 받은 뒤 편집기를 채운다
+  const wasPending = useRef(false);
+  useEffect(() => {
+    if (wasPending.current && note && !note.downloadPending) setEpoch((e) => e + 1);
+    wasPending.current = !!note?.downloadPending;
+  }, [note?.downloadPending]);
+
   // 편집기 내용은 처음 열 때(또는 사용자가 다른 버전을 고른 뒤)에만 채운다. 입력 중 값은 건드리지 않는다
   const filledFor = useRef<string>('');
   useEffect(() => {
@@ -59,7 +66,9 @@ export function Editor({ app, data, noteId, cursor, scroll, onBack, showBack }: 
     ta.scrollTop = scroll;
   }, [note, noteId, epoch]);
 
+  const dirty = useRef(false);
   const persist = () => {
+    dirty.current = true;
     const title = titleRef.current!.value;
     const body = bodyRef.current!.value;
     pendingSaves.current++;
@@ -93,10 +102,20 @@ export function Editor({ app, data, noteId, cursor, scroll, onBack, showBack }: 
 
   // 화면 이동, 앱 전환, 화면 잠금: 남은 입력과 위치를 즉시 기록
   useEffect(() => {
-    const onHide = () => {
-      if (document.visibilityState === 'hidden') rememberPos(true);
+    // 조합이 끝나기를 기다리지 않고 편집기의 현재 문자열을 저장한다
+    const flushNow = () => {
+      const ta = bodyRef.current;
+      const ti = titleRef.current;
+      if (ta && ti && dirty.current) {
+        journalWrite(noteId, ti.value, ta.value);
+        void app.store.saveContent(noteId, { title: ti.value, body: ta.value });
+      }
+      rememberPos(true);
     };
-    const onPageHide = () => rememberPos(true);
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') flushNow();
+    };
+    const onPageHide = () => flushNow();
     const beforeUnload = (e: BeforeUnloadEvent) => {
       if (lastFailed.current || pendingSaves.current > 0) {
         e.preventDefault();
@@ -184,7 +203,7 @@ export function Editor({ app, data, noteId, cursor, scroll, onBack, showBack }: 
           {status.text}
         </span>
         {status.kind === 'auth' && (
-          <button class="link-btn" onClick={() => app.connect().then(() => app.engine.syncNow()).catch(() => toast('연결하지 못했어요'))}>
+          <button class="link-btn" data-auth-button onClick={() => app.connect(true).then(() => app.engine.syncNow()).catch(() => toast('연결하지 못했어요'))}>
             다시 연결
           </button>
         )}
@@ -196,7 +215,7 @@ export function Editor({ app, data, noteId, cursor, scroll, onBack, showBack }: 
         )}
         <span class="spacer" />
         <button class="icon-btn" onClick={move} title="폴더 이동">📁 {folderName}</button>
-        <button class="icon-btn" onClick={() => app.exportNote({ title: titleRef.current!.value, body: bodyRef.current!.value })} title="TXT 내보내기">
+        <button class="icon-btn" onClick={() => app.exportNote({ title: titleRef.current!.value, body: bodyRef.current!.value, eol: note.eol })} title="TXT 내보내기">
           ⤓
         </button>
         <button class="icon-btn" onClick={remove} title="휴지통으로">🗑</button>
@@ -219,6 +238,7 @@ export function Editor({ app, data, noteId, cursor, scroll, onBack, showBack }: 
         class="title-input"
         placeholder={displayTitle('', bodyRef.current?.value ?? note.body) === '제목 없음' ? '제목 (선택)' : displayTitle('', bodyRef.current?.value ?? note.body)}
         onInput={persist}
+        maxLength={TITLE_MAX}
         disabled={note.downloadPending || !!remote && !!note.conflict}
         aria-label="제목"
       />

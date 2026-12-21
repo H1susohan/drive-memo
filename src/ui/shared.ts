@@ -55,18 +55,20 @@ export function noteStatus(n: Note, save: SaveState | undefined, sync: SyncState
   if (n.conflict) return { kind: 'conflict', text: '두 버전 확인' };
   if (n.downloadPending) return { kind: 'download', text: '다운로드 대기' };
   if (n.owner === LOCAL_OWNER) return { kind: 'local', text: '기기에 저장됨 · 이 기기 전용' };
+  if (n.outside) return { kind: 'local', text: 'Drive에서 메모장 밖으로 옮겨짐' };
   const empty = !n.title.trim() && !n.body.trim() && !n.driveCreated;
   if (empty) return { kind: 'local', text: '기기에 저장됨' };
   const pending = n.rev > n.ackRev || !n.driveCreated;
   if (!pending) return { kind: 'done', text: 'Drive 저장 완료' };
   if (sync.problem === 'auth') return { kind: 'auth', text: '기기에 저장됨 · 다시 연결 필요' };
+  // 토큰을 조용히 다시 받는 동안에도 '동기화 대기'를 유지한다
   if (sync.problem === 'quota') return { kind: 'quota', text: '기기에 저장됨 · Drive 공간 부족' };
   return { kind: 'pending', text: '기기에 저장됨 · 동기화 대기' };
 }
 
 /** 폴더 트리 순서(상위 → 하위)로 정렬하고 깊이를 붙인다 */
-export function folderTree(folders: Folder[], includeTrashed = false): { folder: Folder; depth: number }[] {
-  const out: { folder: Folder; depth: number }[] = [];
+export function folderTree(folders: Folder[], includeTrashed = false): { folder: Folder; depth: number; label: string }[] {
+  const out: { folder: Folder; depth: number; label: string }[] = [];
   const byParent = new Map<string | null, Folder[]>();
   const ids = new Set(folders.map((f) => f.id));
   for (const f of folders) {
@@ -76,8 +78,14 @@ export function folderTree(folders: Folder[], includeTrashed = false): { folder:
     byParent.get(p)!.push(f);
   }
   const walk = (p: string | null, depth: number) => {
-    for (const f of (byParent.get(p) ?? []).sort((a, b) => a.name.localeCompare(b.name, 'ko'))) {
-      out.push({ folder: f, depth });
+    const kids = (byParent.get(p) ?? []).sort((a, b) => a.name.localeCompare(b.name, 'ko') || a.createdAt - b.createdAt);
+    const seen = new Map<string, number>();
+    for (const f of kids) {
+      // 같은 위치에 같은 이름이 둘이면 나중에 만든 쪽 옆에 (2)를 덧붙여 표시한다 (저장된 이름은 그대로)
+      const k = f.name.toLowerCase();
+      const nth = (seen.get(k) ?? 0) + 1;
+      seen.set(k, nth);
+      out.push({ folder: f, depth, label: nth > 1 ? `${f.name} (${nth})` : f.name });
       if (depth < 50) walk(f.id, depth + 1);
     }
   };

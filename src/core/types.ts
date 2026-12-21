@@ -9,7 +9,8 @@ export interface SyncBase {
   parentId: string | null; // 로컬 폴더 ID (null = 기본 폴더)
   trashed: boolean;
   md5?: string; // 메모 본문의 md5 (폴더는 없음)
-  body?: string; // 메모 본문 (병합 판단용)
+  body?: string; // 메모 본문 (병합 판단용, 줄바꿈은 \n으로 정리한 값)
+  fileName: string; // 마지막으로 확인한 Drive 파일명 (Drive 웹에서 이름을 바꿨는지 판단)
 }
 
 export interface Note {
@@ -33,6 +34,12 @@ export interface Note {
   conflict?: RemoteVersion;
   /** 편집 중인 글에 들어온 원격 변경 (사용자가 불러오기 전까지 보관) */
   pendingRemote?: RemoteVersion;
+  /** 파일의 줄바꿈 방식. 업로드할 때 그대로 되돌린다 */
+  eol?: '\n' | '\r\n';
+  /** Drive에서 메모장 폴더 밖으로 옮겨진 메모 (앱 휴지통에 표시, 복원하면 원래 폴더로) */
+  outside?: boolean;
+  /** 가져오기로 만든 메모의 원본 파일 ID */
+  importSrc?: string;
 }
 
 export interface Folder {
@@ -52,6 +59,10 @@ export interface Folder {
 }
 
 export interface RemoteVersion {
+  fileName?: string;
+  /** 편집 중 수신: 알림을 띄운 시점의 기기 제목·본문 (그 뒤로 사용자가 더 고쳤는지 판단) */
+  localTitle?: string;
+  localBody?: string;
   title: string;
   body: string;
   folderId: string | null;
@@ -101,4 +112,17 @@ export interface Meta {
 
 export type SaveState = 'saving' | 'saved' | 'failed';
 
-export type SyncProblem = null | 'auth' | 'quota' | 'network' | 'error';
+/** auth-refresh: 토큰을 조용히 다시 받는 중(다음 클릭에서 시도). auth: 재발급 실패 → '다시 연결' */
+export type SyncProblem = null | 'auth-refresh' | 'auth' | 'quota' | 'network' | 'error';
+
+export type NoticeKind = 'title-conflict' | 'move-conflict' | 'folder-name-conflict' | 'folder-partial-restore' | 'cycle-cancelled' | 'reuploaded' | 'restored-to-default';
+
+/** 자동으로 처리하고 알리기만 하는 일 (잠깐 보이는 알림) */
+export interface Notice {
+  id: string;
+  kind: NoticeKind;
+  text: string;
+  targetId?: string;
+  value?: string | null; // 되돌릴 때 쓸 값 (기기 제목, 원래 옮긴 폴더 등)
+  action?: string; // 버튼 이름
+}

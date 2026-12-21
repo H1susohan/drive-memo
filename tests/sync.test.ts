@@ -345,6 +345,30 @@ describe('동기화', () => {
     expect((await b.store.listRecovery())[0].reason).toBe('replaced');
   });
 
+  it('편집 중에도 이 기기의 제목 변경은 올리고, 편집기를 떠나면 받은 본문을 반영한다', async () => {
+    const drive = new FakeDrive();
+    const a = await device(drive);
+    const b = await device(drive);
+    const n = await a.store.createNote(null);
+    await a.store.saveContent(n.id, { body: '처음' });
+    await a.engine.syncNow();
+    await b.engine.syncNow();
+    await a.store.saveContent(n.id, { body: 'PC 본문' });
+    await a.engine.syncNow();
+    b.engine.activeNoteId = n.id;
+    await b.store.saveContent(n.id, { title: '폰 제목' });
+    await b.engine.syncNow();
+    let cur = (await b.store.getNote(n.id))!;
+    expect([cur.title, cur.body]).toEqual(['폰 제목', '처음']); // 편집기 내용은 그대로
+    expect(cur.pendingRemote?.body).toBe('PC 본문');
+    await a.engine.syncNow();
+    expect((await a.store.getNote(n.id))?.title).toBe('폰 제목'); // 제목은 이미 올라감
+    b.engine.activeNoteId = null;
+    await b.engine.syncNow();
+    cur = (await b.store.getNote(n.id))!;
+    expect([cur.title, cur.body, cur.pendingRemote, cur.ackRev === cur.rev]).toEqual(['폰 제목', 'PC 본문', undefined, true]);
+  });
+
   it('계정을 바꿔도 다른 계정에 글이 섞이지 않는다', async () => {
     const d1 = new FakeDrive('acc1');
     const d2 = new FakeDrive('acc2');

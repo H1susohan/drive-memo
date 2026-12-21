@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import type { App } from '../app';
+import type { App, ImportResult } from '../app';
 import { exportText } from '../app';
 import type { Folder, Note, ViewState } from '../core/types';
 import { displayTitle, preview, safeFileBase } from '../core/title';
@@ -8,6 +8,20 @@ import { askText, chooseDialog, confirmDialog, toast } from './dialog';
 import { folderTree, noteStatus, useData, useRerender, when, type Data } from './shared';
 
 type ListTarget = string | null | 'all' | 'trash' | 'recovery';
+
+function useOnline() {
+  const [online, setOnline] = useState(() => navigator.onLine);
+  useEffect(() => {
+    const on = () => setOnline(navigator.onLine);
+    window.addEventListener('online', on);
+    window.addEventListener('offline', on);
+    return () => {
+      window.removeEventListener('online', on);
+      window.removeEventListener('offline', on);
+    };
+  }, []);
+  return online;
+}
 
 function useNarrow() {
   const q = '(max-width: 760px)';
@@ -29,6 +43,24 @@ export function Main({ app }: { app: App }) {
   const view = app.view;
 
   const listTarget: ListTarget = view.kind === 'list' ? view.folderId : view.from.folderId;
+
+  // 자동으로 처리한 일은 잠깐 보이는 알림으로 (필요하면 되돌리기 버튼)
+  useEffect(
+    () =>
+      app.store.onNotice((n) => {
+        const undo =
+          n.targetId && n.action
+            ? async () => {
+                if (n.kind === 'title-conflict') await app.store.saveContent(n.targetId!, { title: n.value ?? '' });
+                else if (n.kind === 'move-conflict') await app.store.moveNote(n.targetId!, n.value ?? null);
+                else if (n.kind === 'folder-name-conflict') await app.store.renameFolder(n.targetId!, n.value ?? '');
+                app.engine.schedule(500);
+              }
+            : undefined;
+        toast(n.text, undo && n.action ? { label: n.action, run: undo } : undefined);
+      }),
+    [app]
+  );
 
   // 안드로이드 뒤로 가기·브라우저 뒤로 가기: 편집기에서 원래 목록으로
   useEffect(() => {
@@ -80,7 +112,7 @@ function Sidebar({ app, data, current, onOpen, onClose }: { app: App; data: Data
   const sync = app.engine.state;
   const counts = useMemo(() => {
     const c = new Map<string | null, number>();
-    for (const n of data.notes) if (!n.trashed) c.set(n.folderId, (c.get(n.folderId) ?? 0) + 1);
+    for (const n of data.notes) if (!n.trashed && !n.outside) c.set(n.folderId, (c.get(n.folderId) ?? 0) + 1);
     return c;
   }, [data.notes]);
   const conflicts = data.notes.filter((n) => n.conflict).length;
@@ -101,7 +133,7 @@ function Sidebar({ app, data, current, onOpen, onClose }: { app: App; data: Data
     } else if (action === 'move') {
       const choices = [
         { label: '최상위', value: '' },
-        ...folderTree(data.folders.filter((x) => x.owner === f.owner)).filter(({ folder }) => folder.id !== f.id).map(({ folder, depth }) => ({ label: `${'　'.repeat(depth)}${folder.name}`, value: folder.id }))
+        ...folderTree(data.folders.filter((x) => x.owner === f.owner)).filter(({ folder }) => folder.id !== f.id).map(({ folder, depth, label }) => ({ label: `${'　'.repeat(depth)}${label}`, value: folder.id }))
       ];
       const to = await chooseDialog('어디로 옮길까요?', choices);
       if (to === null) return;
@@ -123,7 +155,7 @@ function Sidebar({ app, data, current, onOpen, onClose }: { app: App; data: Data
 
   const newFolder = async () => {
     const parent = typeof current === 'string' && data.folderMap.has(current) ? current : null;
-    const name = await askText(parent ? `'${data.folderMap.get(parent)!.name}' 안에 새 폴더` : '새 폴더 이름', '', '만들기');
+    const name = (await askText(parent ? `'${data.folderMap.get(parent)!.name}' 안에 새 폴더` : '새 폴더 이름', '새 폴더', '만들기'));
     if (!name) return;
     await app.store.createFolder(parent, name);
     app.engine.schedule(1000);
@@ -135,7 +167,7 @@ function Sidebar({ app, data, current, onOpen, onClose }: { app: App; data: Data
       <nav class={`sidebar ${onClose ? 'drawer' : ''}`}>
         <div class="brand">메모장</div>
         <button class={`nav-item ${current === 'all' ? 'active' : ''}`} onClick={() => onOpen('all')}>
-          전체 메모 <span class="count">{data.notes.filter((n) => !n.trashed && !app.store.isFolderHidden(data.folderMap, n.folderId)).length}</span>
+          전체 메모 <span class="count">{data.notes.filter((n) => !n.trashed && !n.outside && !app.store.isFolderHidden(data.folderMap, n.folderId)).length}</span>
         </button>
         <button class={`nav-item ${current === null ? 'active' : ''}`} onClick={() => onOpen(null)}>
           기본 폴더 <span class="count">{counts.get(null) ?? 0}</span>
@@ -144,10 +176,10 @@ function Sidebar({ app, data, current, onOpen, onClose }: { app: App; data: Data
           <span>폴더</span>
           <button class="icon-btn small" onClick={newFolder} title="새 폴더">＋</button>
         </div>
-        {tree.map(({ folder, depth }) => (
+        {tree.map(({ folder, depth, label }) => (
           <div class={`nav-item folder ${current === folder.id ? 'active' : ''}`} style={{ paddingLeft: `${12 + depth * 14}px` }}>
             <button class="folder-name" onClick={() => onOpen(folder.id)}>
-              {folder.name} <span class="count">{counts.get(folder.id) ?? 0}</span>
+              {label} <span class="count">{counts.get(folder.id) ?? 0}</span>
             </button>
             <button class="icon-btn small" onClick={() => folderMenu(folder)} aria-label={`${folder.name} 메뉴`}>⋯</button>
           </div>
@@ -188,18 +220,34 @@ function AccountBox({ app, sync, conflicts, current }: { app: App; sync: App['en
     }
   };
 
+  const online = useOnline();
+  const report = async (r: ImportResult) => {
+    app.engine.schedule(1000);
+    if (r.openNoteId) {
+      const n = await app.store.getNote(r.openNoteId);
+      if (n) void app.navigate({ kind: 'edit', noteId: n.id, cursor: 0, scroll: 0, from: { folderId: n.folderId, scroll: 0 } });
+    }
+    if (!r.imported && !r.skipped.length) return;
+    const head = `${r.imported}개 가져옴${r.skipped.length ? `, ${r.skipped.length}개 건너뜀` : ''}`;
+    if (r.skipped.length) await confirmDialog('가져오기 결과', `${head}\n\n${r.skipped.map((x) => `· ${x.name}: ${x.reason}`).join('\n')}`, '확인');
+    else toast(head);
+  };
   const importLocal = async (files: FileList | null) => {
     if (!files?.length) return;
-    const n = await app.importFiles(files, folderForImport);
-    toast(`메모 ${n}개를 가져왔어요`);
-    app.engine.schedule(1000);
+    await report(await app.importFiles(files, folderForImport));
+    if (fileRef.current) fileRef.current.value = '';
   };
 
   const importDrive = async () => {
     try {
-      const n = await app.importFromDrive(folderForImport);
-      if (n) toast(`Drive에서 메모 ${n}개를 가져왔어요`);
-      app.engine.schedule(1000);
+      const r = await app.importFromDrive(folderForImport, async (name) => {
+        const v = await chooseDialog(`'${name}'은(는) 이미 가져온 메모가 있어요`, [
+          { label: '열기', value: 'open' },
+          { label: '사본으로 다시 가져오기', value: 'copy' }
+        ]);
+        return (v as 'open' | 'copy' | null) ?? 'skip';
+      });
+      await report(r);
     } catch (e) {
       toast(`가져오지 못했어요: ${(e as Error).message}`);
     }
@@ -211,6 +259,8 @@ function AccountBox({ app, sync, conflicts, current }: { app: App; sync: App['en
       ? '동기화 중…'
       : sync.problem === 'auth'
         ? '다시 연결 필요'
+        : sync.problem === 'auth-refresh'
+          ? '동기화 대기 · 화면을 누르면 이어서 동기화'
         : sync.problem === 'quota'
           ? 'Drive 공간 부족'
           : sync.problem === 'network'
@@ -230,13 +280,16 @@ function AccountBox({ app, sync, conflicts, current }: { app: App; sync: App['en
           <div class="email">{app.account.email}</div>
           <div class="account-actions">
             {sync.problem === 'auth' ? (
-              <button class="primary" onClick={() => connect()}>다시 연결</button>
+              <button class="primary" data-auth-button onClick={() => connect(true)}>다시 연결</button>
             ) : (
               <button onClick={() => app.engine.syncNow()} disabled={sync.running}>지금 동기화</button>
             )}
-            <button onClick={importDrive}>Drive에서 가져오기</button>
+            <button onClick={importDrive} disabled={!online} title={online ? '' : '연결되면 사용할 수 있어요'}>
+              Drive에서 가져오기
+            </button>
+            {!online && <small class="muted">Drive에서 가져오기는 연결되면 사용할 수 있어요.</small>}
             <button onClick={() => fileRef.current?.click()}>파일 가져오기</button>
-            <button onClick={() => connect(true)}>계정 변경</button>
+            <button data-auth-button onClick={() => connect(true)}>계정 변경</button>
             <button
               onClick={async () => {
                 if (await confirmDialog('연결 해제', '이 계정의 메모는 기기에 남고, 다시 연결하면 이어서 동기화해요.', '해제')) await app.disconnect();
@@ -248,12 +301,15 @@ function AccountBox({ app, sync, conflicts, current }: { app: App; sync: App['en
         </>
       ) : (
         <div class="account-actions">
-          <button class="primary" onClick={() => connect()} disabled={!app.configured} title={app.configured ? '' : 'OAuth 클라이언트 ID 설정 필요'}>
+          <button class="primary" data-auth-button onClick={() => connect()} disabled={!app.configured} title={app.configured ? '' : 'OAuth 클라이언트 ID 설정 필요'}>
             Google Drive 연결
           </button>
           <button onClick={() => fileRef.current?.click()}>파일 가져오기</button>
           {!app.configured && <small class="muted">Drive 연결은 OAuth 클라이언트 ID를 설정하면 켜져요.</small>}
         </div>
+      )}
+      {app.account && (
+        <small class="muted">Drive의 메모장 폴더에 직접 올린 파일은 앱에 보이지 않아요. ‘Drive에서 가져오기’를 써 주세요.</small>
       )}
       <input ref={fileRef} type="file" accept=".txt,text/plain" multiple hidden onChange={(e) => importLocal((e.target as HTMLInputElement).files)} />
     </div>
@@ -279,7 +335,7 @@ function ListPane({ app, data, target, narrow, onMenu }: { app: App; data: Data;
   if (target === 'recovery') return <RecoveryPane app={app} data={data} narrow={narrow} onMenu={onMenu} />;
 
   const q = query.trim().toLowerCase();
-  const visible = data.notes.filter((n) => !n.trashed && !app.store.isFolderHidden(data.folderMap, n.folderId));
+  const visible = data.notes.filter((n) => !n.trashed && !n.outside && !app.store.isFolderHidden(data.folderMap, n.folderId));
   const notes = (q
     ? visible.filter((n) => n.title.toLowerCase().includes(q) || n.body.toLowerCase().includes(q))
     : target === 'all'
@@ -309,8 +365,8 @@ function ListPane({ app, data, target, narrow, onMenu }: { app: App; data: Data;
         {narrow && parent !== undefined && (
           <button class="folder-row" onClick={() => app.navigate({ kind: 'list', folderId: parent ?? null, scroll: 0 })}>↑ 상위 폴더</button>
         )}
-        {subfolders.map(({ folder }) => (
-          <button class="folder-row" onClick={() => app.navigate({ kind: 'list', folderId: folder.id, scroll: 0 })}>📁 {folder.name}</button>
+        {subfolders.map(({ folder, label }) => (
+          <button class="folder-row" onClick={() => app.navigate({ kind: 'list', folderId: folder.id, scroll: 0 })}>📁 {label}</button>
         ))}
         {notes.length === 0 && <p class="muted pad">{q ? '검색 결과가 없어요.' : '메모가 없어요.'}</p>}
         {notes.map((n) => {
@@ -336,7 +392,7 @@ function ListPane({ app, data, target, narrow, onMenu }: { app: App; data: Data;
 
 function TrashPane({ app, data, narrow, onMenu }: { app: App; data: Data; narrow: boolean; onMenu: () => void }) {
   const folders = data.folders.filter((f) => f.trashed);
-  const notes = data.notes.filter((n) => n.trashed).sort((a, b) => (b.trashedAt ?? 0) - (a.trashedAt ?? 0));
+  const notes = data.notes.filter((n) => n.trashed || n.outside).sort((a, b) => (b.trashedAt ?? 0) - (a.trashedAt ?? 0));
   const inFolder = (f: Folder) => {
     const ids = new Set([f.id]);
     for (let grew = true; grew; ) {
@@ -374,14 +430,12 @@ function TrashPane({ app, data, narrow, onMenu }: { app: App; data: Data; narrow
           <div class="trash-row">
             <div>
               <div class="note-title">{displayTitle(n.title, n.body)}</div>
-              <div class="note-preview">{preview(n.title, n.body)}</div>
+              <div class="note-preview">{n.outside ? 'Drive에서 메모장 밖으로 옮겨짐' : preview(n.title, n.body)}</div>
             </div>
             <div class="row-actions">
               <button
                 onClick={async () => {
                   await app.store.restoreNote(n.id);
-                  // 원래 폴더가 휴지통에 있으면 기본 폴더로 복원
-                  if (n.folderId && app.store.isFolderHidden(data.folderMap, n.folderId)) await app.store.moveNote(n.id, null);
                   app.engine.schedule(500);
                   toast('복원했어요');
                 }}

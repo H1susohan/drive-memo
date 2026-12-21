@@ -98,7 +98,7 @@ export function chooseDialog(title: string, choices: Choice[]): Promise<string |
 }
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
-export function toast(message: string) {
+export function toast(message: string, action?: { label: string; run: () => void | Promise<void> }) {
   let el = document.getElementById('toast');
   if (!el) {
     el = document.createElement('div');
@@ -107,7 +107,17 @@ export function toast(message: string) {
     document.body.appendChild(el);
   }
   el.textContent = message;
+  if (action) {
+    const b = document.createElement('button');
+    b.textContent = action.label;
+    b.onclick = () => {
+      el!.classList.remove('show');
+      void action.run();
+    };
+    el.appendChild(b);
+  }
+  el.classList.toggle('has-action', !!action);
   el.classList.add('show');
   if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el!.classList.remove('show'), 3000);
+  toastTimer = setTimeout(() => el!.classList.remove('show'), action ? 8000 : 3000);
 }

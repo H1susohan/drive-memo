@@ -41,6 +41,12 @@ export class FakeDrive {
           if (!f) throw new DriveError('notfound', 'nf');
           return f.content ?? '';
         }),
+      downloadBytes: (id) =>
+        hook('download', () => {
+          const f = d.files.get(id);
+          if (!f) throw new DriveError('notfound', 'nf');
+          return new TextEncoder().encode(f.content ?? '').buffer as ArrayBuffer;
+        }),
       generateIds: (n) => hook('generateIds', () => Array.from({ length: n }, () => `gen-${++d.seq}`)),
       create: (meta, content) => hook('create', () => d.create(meta, content)),
       update: (id, meta, opts, content) => hook('update', () => d.update(id, meta, opts ?? {}, content)),
@@ -77,7 +83,7 @@ export class FakeDrive {
     const kind = m?.[1];
     const onlyLive = q.includes('trashed=false');
     return [...this.files.values()]
-      .filter((f) => f.appProperties?.memoApp === kind)
+      .filter((f) => f.appProperties?.k === kind)
       .filter((f) => !onlyLive || !this.isTrashed(f))
       .map((f) => this.view(f.id)!);
   }
@@ -96,6 +102,7 @@ export class FakeDrive {
       explicitlyTrashed: false,
       version: '1',
       modifiedTime: this.tick(),
+      createdTime: new Date(this.clock).toISOString(),
       appProperties: props,
       content,
       md5Checksum: content !== undefined ? md5(content) : undefined,
@@ -129,10 +136,17 @@ export class FakeDrive {
   }
 
   notes() {
-    return [...this.files.values()].filter((f) => f.appProperties?.memoApp === 'note');
+    return [...this.files.values()].filter((f) => f.appProperties?.k === 'memo');
   }
   folders() {
-    return [...this.files.values()].filter((f) => f.appProperties?.memoApp === 'folder');
+    return [...this.files.values()].filter((f) => f.appProperties?.k === 'folder');
+  }
+  /** Drive 웹에서 사용자가 직접 하는 일 흉내 */
+  webEdit(id: string, patch: { name?: string; content?: string; parent?: string; trashed?: boolean }) {
+    this.update(id, { name: patch.name, trashed: patch.trashed }, { addParents: patch.parent }, patch.content);
+  }
+  rootId() {
+    return [...this.files.values()].find((f) => f.appProperties?.k === 'root')!.id;
   }
 }
 

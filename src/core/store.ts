@@ -1,5 +1,5 @@
 import { getMeta, uid, type DB } from './db';
-import { LOCAL_OWNER, type Folder, type Note, type RecoveryCopy, type RecoveryReason } from './types';
+import { LOCAL_OWNER, type Folder, type Note, type Notice, type RecoveryCopy, type RecoveryReason } from './types';
 import { displayTitle } from './title';
 
 type Listener = () => void;
@@ -21,6 +21,19 @@ export class Store {
     const meta = await getMeta(db);
     s.owner = meta.currentAccount ?? LOCAL_OWNER;
     return s;
+  }
+
+  private noticeListeners = new Set<(n: Notice) => void>();
+
+  /** 자동 처리 후 잠깐 보여 줄 알림 */
+  notify(n: Omit<Notice, 'id'>): void {
+    const notice = { ...n, id: uid() };
+    for (const l of this.noticeListeners) l(notice);
+  }
+
+  onNotice(fn: (n: Notice) => void): () => void {
+    this.noticeListeners.add(fn);
+    return () => this.noticeListeners.delete(fn);
   }
 
   subscribe(fn: Listener): () => void {
@@ -183,8 +196,68 @@ export class Store {
     return this.mutateNote(id, (n) => ({ ...n, trashed: true, trashedAt: this.now(), rev: n.rev + 1 }));
   }
 
-  restoreNote(id: string) {
-    return this.mutateNote(id, (n) => ({ ...n, trashed: false, trashedAt: undefined, rev: n.rev + 1 }));
+  /**
+   * 휴지통 복원 (기획서 4장 '휴지통 복원과 원래 폴더')
+   * - 원래 폴더가 있으면 그곳으로
+   * - 원래 폴더도 휴지통이면 그 폴더(와 상위)를 함께 복원하고, 그 안의 다른 항목은 휴지통에 둔다
+   * - 원래 폴더를 찾을 수 없으면 기본 폴더로 복원하고 알린다
+   */
+  async restoreNote(id: string) {
+    const n = await this.getNote(id);
+    if (!n) return undefined;
+    let folderId = n.folderId;
+    if (folderId) {
+      const f = await this.getFolder(folderId);
+      if (!f) {
+        folderId = null;
+        this.notify({ kind: 'restored-to-default', text: '원래 폴더가 없어 기본 폴더로 복원했어요.' });
+      } else {
+        await this.restoreChainOnly(folderId, { noteId: id });
+      }
+    }
+    return this.mutateNote(id, (cur) => ({
+      ...cur,
+      trashed: false,
+      outside: undefined,
+      trashedAt: undefined,
+      folderId,
+      rev: cur.rev + 1
+    }));
+  }
+
+  /**
+   * folderId와 그 상위 중 휴지통에 있는 폴더만 꺼낸다. 꺼낸 폴더 안의 다른 항목(keep 제외)은
+   * 개별적으로 휴지통에 넣어, 함께 딸려 나오지 않게 한다.
+   */
+  async restoreChainOnly(folderId: string, keep: { noteId?: string; folderId?: string }) {
+    const chain: Folder[] = [];
+    for (let cur: string | null = folderId, guard = 0; cur && guard < 100; guard++) {
+      const f = await this.getFolder(cur);
+      if (!f) break;
+      chain.push(f);
+      cur = f.parentId;
+    }
+    const restoring = chain.filter((f) => f.trashed);
+    if (!restoring.length) return;
+    const chainIds = new Set(chain.map((f) => f.id));
+    const t = this.now();
+    const allFolders = await this.db.getAllFromIndex('folders', 'owner', chain[0].owner);
+    const allNotes = await this.db.getAllFromIndex('notes', 'owner', chain[0].owner);
+    const tx = this.db.transaction(['folders', 'notes'], 'readwrite');
+    for (const f of restoring) {
+      // 꺼내는 폴더 안의 다른 항목은 휴지통에 남긴다
+      for (const sub of allFolders) {
+        if (sub.parentId === f.id && !chainIds.has(sub.id) && sub.id !== keep.folderId && !sub.trashed)
+          await tx.objectStore('folders').put({ ...sub, trashed: true, trashedAt: t, rev: sub.rev + 1 });
+      }
+      for (const n of allNotes) {
+        if (n.folderId === f.id && n.id !== keep.noteId && !n.trashed)
+          await tx.objectStore('notes').put({ ...n, trashed: true, trashedAt: t, rev: n.rev + 1 });
+      }
+      await tx.objectStore('folders').put({ ...f, trashed: false, trashedAt: undefined, rev: f.rev + 1 });
+    }
+    await tx.done;
+    this.emit();
   }
 
   /** 휴지통의 메모를 영구 삭제. Drive에 있던 파일은 동기화 때 지운다. */
@@ -219,7 +292,7 @@ export class Store {
       id: uid(),
       owner: parent?.owner ?? this.owner,
       parentId,
-      name: name.trim() || '새 폴더',
+      name: name.trim().slice(0, 100) || '새 폴더',
       createdAt: t,
       modifiedAt: t,
       trashed: false,
@@ -240,7 +313,7 @@ export class Store {
   }
 
   renameFolder(id: string, name: string) {
-    return this.mutateFolder(id, (f) => ({ ...f, name: name.trim() || f.name, rev: f.rev + 1, modifiedAt: this.now() }));
+    return this.mutateFolder(id, (f) => ({ ...f, name: name.trim().slice(0, 100) || f.name, rev: f.rev + 1, modifiedAt: this.now() }));
   }
 
   async moveFolder(id: string, parentId: string | null) {
@@ -274,8 +347,14 @@ export class Store {
     return this.mutateFolder(id, (f) => ({ ...f, trashed: true, trashedAt: this.now(), rev: f.rev + 1 }));
   }
 
-  restoreFolder(id: string) {
-    return this.mutateFolder(id, (f) => ({ ...f, trashed: false, trashedAt: undefined, rev: f.rev + 1 }));
+  async restoreFolder(id: string) {
+    const f = await this.getFolder(id);
+    if (f?.parentId) {
+      const parent = await this.getFolder(f.parentId);
+      if (!parent) await this.mutateFolder(id, (x) => ({ ...x, parentId: null, rev: x.rev + 1 }));
+      else await this.restoreChainOnly(f.parentId, { folderId: id });
+    }
+    return this.mutateFolder(id, (x) => ({ ...x, trashed: false, trashedAt: undefined, rev: x.rev + 1 }));
   }
 
   // ---------- 복구 사본 ----------

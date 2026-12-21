@@ -1,14 +1,19 @@
 /**
- * Drive appProperties는 키+값이 124바이트로 제한된다.
- * 제목·폴더 이름(앱 기준 이름)을 여러 키(t0, t1, …)로 나눠 저장한다.
- * 파일명은 사람이 Drive에서 알아보기 위한 참고용이고, 앱은 항상 이 값을 읽는다.
+ * Drive appProperties 구성 (기획서 6장)
+ *   k   : memo | folder | root
+ *   id  : 메모·폴더 고유 ID
+ *   fv  : 저장 형식 버전
+ *   t0~t3: 제목 또는 폴더 이름. 키+값 124바이트 제한 때문에 UTF-8 120바이트 이하로 글자 경계에서 나눈다.
+ *   src : 가져온 메모의 원본 파일 ID
+ * 파일명은 사람이 Drive에서 알아보기 위한 참고용이고, 앱은 이 값을 기준으로 읽는다.
  */
-export const APP_KEY = 'memoApp';
-const MAX_CHUNKS = 8;
-const CHUNK_BYTES = 118;
+export const KIND_KEY = 'k';
+export const FORMAT_VERSION = '1';
+const MAX_CHUNKS = 4;
+const CHUNK_BYTES = 120;
 const enc = new TextEncoder();
 
-export function chunkName(name: string, prefix: string): Record<string, string | null> {
+export function chunkName(name: string): Record<string, string | null> {
   const out: Record<string, string | null> = {};
   const chunks: string[] = [];
   let cur = '';
@@ -25,16 +30,14 @@ export function chunkName(name: string, prefix: string): Record<string, string |
     curBytes += b;
   }
   if (chunks.length < MAX_CHUNKS && cur) chunks.push(cur);
-  for (let i = 0; i < MAX_CHUNKS; i++) out[`${prefix}${i}`] = i < chunks.length ? chunks[i] : null;
-  out[`${prefix}n`] = String(chunks.length);
+  for (let i = 0; i < MAX_CHUNKS; i++) out[`t${i}`] = i < chunks.length ? chunks[i] : null;
   return out;
 }
 
-export function readName(props: Record<string, string> | undefined, prefix: string): string | undefined {
-  if (!props || props[`${prefix}n`] === undefined) return undefined;
-  const n = Number(props[`${prefix}n`]) || 0;
+export function readName(props: Record<string, string> | undefined): string {
+  if (!props) return '';
   let s = '';
-  for (let i = 0; i < n; i++) s += props[`${prefix}${i}`] ?? '';
+  for (let i = 0; i < MAX_CHUNKS; i++) s += props[`t${i}`] ?? '';
   return s;
 }
 
@@ -43,4 +46,9 @@ export function withoutNulls(p: Record<string, string | null>): Record<string, s
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(p)) if (v !== null) out[k] = v;
   return out;
+}
+
+/** 4묶음에 담을 수 있는 만큼으로 자른 이름 */
+export function storableName(name: string): string {
+  return readName(withoutNulls(chunkName(name)));
 }

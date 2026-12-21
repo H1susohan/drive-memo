@@ -10,7 +10,9 @@ export interface DriveFile {
   explicitlyTrashed?: boolean;
   version: string;
   modifiedTime: string;
+  createdTime?: string;
   md5Checksum?: string;
+  size?: string;
   appProperties?: Record<string, string>;
 }
 
@@ -43,19 +45,31 @@ export interface DriveApi {
   list(q: string): Promise<DriveFile[]>;
   get(id: string): Promise<DriveFile | null>;
   download(id: string): Promise<string>;
+  downloadBytes(id: string): Promise<ArrayBuffer>;
   generateIds(count: number): Promise<string[]>;
   create(meta: CreateMeta, content?: string): Promise<DriveFile>;
   update(id: string, meta: UpdateMeta, opts?: { addParents?: string; removeParents?: string }, content?: string): Promise<DriveFile>;
   remove(id: string): Promise<void>;
 }
 
-const FIELDS = 'id,name,mimeType,parents,trashed,explicitlyTrashed,version,modifiedTime,md5Checksum,appProperties';
-const API = 'https://www.googleapis.com/drive/v3';
-const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
+const FIELDS = 'id,name,mimeType,parents,trashed,explicitlyTrashed,version,modifiedTime,createdTime,md5Checksum,appProperties,size';
+function apiBase(): string {
+  try {
+    return (typeof localStorage !== 'undefined' && localStorage.getItem('cfg.driveApi')) || 'https://www.googleapis.com';
+  } catch {
+    return 'https://www.googleapis.com';
+  }
+}
+const BASE = apiBase(); // 개발·테스트 때만 cfg.driveApi로 흉내 서버를 가리킨다
+const API = `${BASE}/drive/v3`;
+const UPLOAD = `${BASE}/upload/drive/v3`;
 
 /** 실제 Google Drive REST v3 구현 */
 export class RestDrive implements DriveApi {
-  constructor(private token: () => Promise<string>) {}
+  constructor(
+    private token: () => Promise<string>,
+    private onUnauthorized: () => void = () => undefined
+  ) {}
 
   private async req(url: string, init: RequestInit = {}): Promise<Response> {
     let res: Response;
@@ -76,7 +90,10 @@ export class RestDrive implements DriveApi {
     } catch {
       /* ignore */
     }
-    if (res.status === 401) throw new DriveError('auth', message, 401);
+    if (res.status === 401) {
+      this.onUnauthorized();
+      throw new DriveError('auth', message, 401);
+    }
     if (res.status === 404) throw new DriveError('notfound', message, 404);
     if (res.status === 409) throw new DriveError('exists', message, 409);
     if (reason === 'storageQuotaExceeded' || reason === 'quotaExceeded') throw new DriveError('quota', message, res.status);
@@ -117,9 +134,12 @@ export class RestDrive implements DriveApi {
   }
 
   async download(id: string): Promise<string> {
+    return decodeText(await this.downloadBytes(id));
+  }
+
+  async downloadBytes(id: string): Promise<ArrayBuffer> {
     const r = await this.req(`${API}/files/${encodeURIComponent(id)}?alt=media`);
-    const buf = await r.arrayBuffer();
-    return decodeText(buf);
+    return r.arrayBuffer();
   }
 
   async generateIds(count: number): Promise<string[]> {
@@ -189,20 +209,32 @@ export class RestDrive implements DriveApi {
   }
 }
 
-/** UTF-8(BOM 포함)과 UTF-16 텍스트를 읽는다. PC 메모장에서 만든 파일도 깨지지 않게 한다. */
-export function decodeText(buf: ArrayBuffer): string {
+/**
+ * BOM이 있으면 그에 따르고(UTF-8, UTF-16), 없으면 UTF-8 → CP949 순으로 읽는다.
+ * 둘 다 실패하면 null (기획서 9장: '글자 인코딩을 알 수 없어요')
+ */
+export function decodeTextStrict(buf: ArrayBuffer): string | null {
   const b = new Uint8Array(buf);
-  if (b[0] === 0xff && b[1] === 0xfe) return new TextDecoder('utf-16le').decode(b.subarray(2));
-  if (b[0] === 0xfe && b[1] === 0xff) return new TextDecoder('utf-16be').decode(b.subarray(2));
-  if (b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) return new TextDecoder('utf-8').decode(b.subarray(3));
+  try {
+    if (b[0] === 0xff && b[1] === 0xfe) return new TextDecoder('utf-16le', { fatal: true }).decode(b.subarray(2));
+    if (b[0] === 0xfe && b[1] === 0xff) return new TextDecoder('utf-16be', { fatal: true }).decode(b.subarray(2));
+    if (b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) return new TextDecoder('utf-8', { fatal: true }).decode(b.subarray(3));
+  } catch {
+    return null;
+  }
   try {
     return new TextDecoder('utf-8', { fatal: true }).decode(b);
   } catch {
-    // 한국어 Windows 기본 인코딩(CP949)으로 저장된 파일
-    try {
-      return new TextDecoder('euc-kr').decode(b);
-    } catch {
-      return new TextDecoder('utf-8').decode(b);
-    }
+    /* CP949 시도 */
   }
+  try {
+    return new TextDecoder('euc-kr', { fatal: true }).decode(b);
+  } catch {
+    return null;
+  }
+}
+
+/** 앱이 만든 파일 읽기: 실패해도 최대한 UTF-8로 */
+export function decodeText(buf: ArrayBuffer): string {
+  return decodeTextStrict(buf) ?? new TextDecoder('utf-8').decode(buf);
 }
