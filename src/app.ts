@@ -5,6 +5,7 @@ import { LOCAL_OWNER, type Note, type ViewState } from './core/types';
 import { displayTitle, noteFileName, TITLE_MAX } from './core/title';
 import { readConfig, StaticTokenProvider, testToken, WebTokenProvider, type TokenProvider } from './auth/google';
 import { pickDriveTextFiles } from './auth/picker';
+import { isNative, NativeTokenProvider } from './auth/native';
 import { decodeTextStrict, DriveError, RestDrive } from './sync/drive';
 import { SyncEngine } from './sync/engine';
 
@@ -39,7 +40,8 @@ export class App {
     const store = await Store.open(db);
     const cfg = readConfig();
     const fixed = testToken();
-    const provider: TokenProvider = auth ?? (fixed ? new StaticTokenProvider(fixed) : new WebTokenProvider(cfg.clientId));
+    const provider: TokenProvider =
+      auth ?? (fixed ? new StaticTokenProvider(fixed) : isNative() ? new NativeTokenProvider() : new WebTokenProvider(cfg.clientId));
     const drive = new RestDrive(
       () => provider.token(),
       () => provider.invalidate()
@@ -157,7 +159,12 @@ export class App {
   // ---------- 계정 ----------
 
   get configured() {
-    return !!this.config.clientId || !!testToken();
+    return isNative() || !!this.config.clientId || !!testToken();
+  }
+
+  /** 웹 Picker는 WebView에서 열 수 없다. 안드로이드는 시스템 파일 선택기(Drive 포함)로 가져온다 */
+  get canUseWebPicker() {
+    return !isNative();
   }
 
   async connect(switchAccount = false) {
@@ -284,6 +291,14 @@ export class App {
 }
 
 export async function exportText(fileName: string, body: string) {
+  if (isNative()) {
+    // 안드로이드: 앱 캐시에 파일을 만들고 공유 시트로 저장 위치(파일, Drive 등)를 고르게 한다
+    const { Filesystem, Directory, Encoding } = await import('@capacitor/filesystem');
+    const { Share } = await import('@capacitor/share');
+    const res = await Filesystem.writeFile({ path: fileName, data: body, directory: Directory.Cache, encoding: Encoding.UTF8 });
+    await Share.share({ title: fileName, files: [res.uri] });
+    return;
+  }
   const blob = new Blob([body], { type: 'text/plain;charset=utf-8' });
   const file = new File([blob], fileName, { type: 'text/plain' });
   const nav = navigator as Navigator & { canShare?: (d: unknown) => boolean };

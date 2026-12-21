@@ -11,10 +11,16 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@capacitor/app": "^9.0.2",
+    "@capacitor/core": "^9.2.0",
+    "@capacitor/filesystem": "^9.0.0",
+    "@capacitor/share": "^9.0.2",
     "idb": "^8.0.4",
     "preact": "^11.3.0"
   },
   "devDependencies": {
+    "@capacitor/android": "^9.2.0",
+    "@capacitor/cli": "^9.2.0",
     "@preact/preset-vite": "^2.10.6",
     "@types/node": "^26.6.12",
     "fake-indexeddb": "^6.2.9",

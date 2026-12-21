@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">메모장</string>
+    <string name="title_activity_main">메모장</string>
+    <string name="package_name">com.hydrogen.drivememo</string>
+    <string name="custom_url_scheme">com.hydrogen.drivememo</string>
+</resources>

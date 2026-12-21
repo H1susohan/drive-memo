@@ -284,11 +284,17 @@ function AccountBox({ app, sync, conflicts, current }: { app: App; sync: App['en
             ) : (
               <button onClick={() => app.engine.syncNow()} disabled={sync.running}>지금 동기화</button>
             )}
-            <button onClick={importDrive} disabled={!online} title={online ? '' : '연결되면 사용할 수 있어요'}>
-              Drive에서 가져오기
-            </button>
+            {app.canUseWebPicker ? (
+              <button onClick={importDrive} disabled={!online} title={online ? '' : '연결되면 사용할 수 있어요'}>
+                Drive에서 가져오기
+              </button>
+            ) : (
+              <button onClick={() => fileRef.current?.click()} disabled={!online}>
+                Drive에서 가져오기
+              </button>
+            )}
             {!online && <small class="muted">Drive에서 가져오기는 연결되면 사용할 수 있어요.</small>}
-            <button onClick={() => fileRef.current?.click()}>파일 가져오기</button>
+            {app.canUseWebPicker && <button onClick={() => fileRef.current?.click()}>파일 가져오기</button>}
             <button data-auth-button onClick={() => connect(true)}>계정 변경</button>
             <button
               onClick={async () => {
