@@ -14,8 +14,8 @@ npm run dev
 node tools/mock-drive-server.mjs   # 브라우저 e2e용 Drive 흉내 서버
 ```
 
-## 설정 (GitHub 저장소 Variables)
-`GOOGLE_CLIENT_ID`, `GOOGLE_API_KEY`(Picker), `GOOGLE_APP_ID`(프로젝트 번호) → Pages 빌드에 들어갑니다.
+## 설정
+구글 연결 값(웹 클라이언트 ID, Picker API 키, 프로젝트 번호)은 `.env.production`에 둡니다. 웹앱에 공개되는 값이며, 클라이언트 보안 비밀번호는 쓰지 않습니다.
 
 ## APK 빌드
 ```bash
