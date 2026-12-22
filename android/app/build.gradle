@@ -24,16 +24,21 @@ android {
     }
     signingConfigs {
         release {
-            // 서명 키는 저장소 밖(프로젝트 공유 폴더)에 둔다. 경로·비밀번호는 환경 변수로 바꿀 수 있다
-            storeFile file(System.getenv("MEMO_KEYSTORE") ?: "/mnt/project-files/android-signing/drivememo.keystore")
-            storePassword System.getenv("MEMO_KEYSTORE_PASSWORD")
-            keyAlias "drivememo"
-            keyPassword System.getenv("MEMO_KEYSTORE_PASSWORD")
+            // 서명 키와 비밀번호는 저장소에 두지 않는다. 환경 변수 또는 저장소 밖 파일에서 읽는다
+            def keystorePath = System.getenv("MEMO_KEYSTORE") ?: "/mnt/project-files/android-signing/drivememo.keystore"
+            def passwordFile = file(System.getenv("MEMO_KEYSTORE_PASSWORD_FILE") ?: "/mnt/project-files/android-signing/keystore-password.txt")
+            def keystorePassword = System.getenv("MEMO_KEYSTORE_PASSWORD") ?: (passwordFile.exists() ? passwordFile.text.trim() : null)
+            if (keystorePassword) {
+                storeFile file(keystorePath)
+                storePassword keystorePassword
+                keyAlias "drivememo"
+                keyPassword keystorePassword
+            }
         }
     }
     buildTypes {
         release {
-            signingConfig signingConfigs.release
+            signingConfig signingConfigs.release.storePassword ? signingConfigs.release : null
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }

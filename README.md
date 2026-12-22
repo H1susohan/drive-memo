@@ -20,5 +20,5 @@ node tools/mock-drive-server.mjs   # 브라우저 e2e용 Drive 흉내 서버
 ## APK 빌드
 ```bash
 npm run build && npx cap sync android   # Node 24 필요
-cd android && ./gradlew assembleRelease # MEMO_KEYSTORE, MEMO_KEYSTORE_PASSWORD
+cd android && ./gradlew assembleRelease # 서명: MEMO_KEYSTORE + MEMO_KEYSTORE_PASSWORD(또는 _FILE) 환경 변수
 ```
